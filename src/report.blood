@@ -1,0 +1,192 @@
+/// What Marrow says, and what it has said before.
+namespace marrow
+
+@derive(Copy, Eq)
+pub enum Look { Plain, Color, Json }
+
+const SHOWN: u64 = 5
+
+/// Every kind in the order it is told, the ones to fix first.
+const KINDS: [Kind; 9] = [.Seal, .Hidden, .Link, .Index, .Front, .Source, .Twin, .Unsealed, .Lonely]
+
+/// Whether a finding has to be fixed, or is only worth a look.
+pub fn must_fix(k: Kind) -> bool {
+    match k {
+        .Unsealed | .Lonely | .Twin => false,
+        _ => true,
+    }
+}
+
+priv fn word_of(k: Kind) -> str {
+    match k {
+        .Seal => "changed evidence",
+        .Hidden => "hidden characters",
+        .Link => "broken link",
+        .Index => "index",
+        .Front => "front matter",
+        .Source => "missing source",
+        .Twin => "same title",
+        .Unsealed => "no fingerprint",
+        .Lonely => "nothing links here",
+    }
+}
+
+priv fn title_of(k: Kind) -> str {
+    match k {
+        .Seal => "Evidence that is not what was filed",
+        .Hidden => "Characters nobody can see",
+        .Link => "Links to pages that are not there",
+        .Index => "The index is out of step",
+        .Front => "Front matter to fix",
+        .Source => "Sources that are not there",
+        .Twin => "Pages with the same title",
+        .Unsealed => "Evidence without a fingerprint, so nobody can tell whether it changed",
+        .Lonely => "Pages nothing links to",
+    }
+}
+
+pub fn Wiki.to_fix(w: Wiki) -> u64 {
+    let n: u64 = 0
+    for f in w.found {
+        if must_fix(f.kind) { n += 1 }
+    }
+    n
+}
+
+priv fn count_of(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+pub fn Wiki.report(w: Wiki, look: Look, all: bool) -> str {
+    match look {
+        .Json => w.rows(),
+        .Plain => w.words(all, "", "", "", ""),
+        .Color => w.words(all, "\u{1b}[1;31m", "\u{1b}[1;32m", "\u{1b}[2m", "\u{1b}[0m"),
+    }
+}
+
+priv fn row_of(f: Found, line: u64) -> str {
+    let level = if must_fix(f.kind) { "fix" } else { "look" }
+    "{\"level\":\"$level\",\"kind\":\"${word_of(f.kind)}\",\"file\":${quoted(f.place)},\"line\":$line,\"what\":${quoted(f.what)}}"
+}
+
+/// One finding on each line, for another program.
+priv fn Wiki.rows(w: Wiki) -> str {
+    let out = std.text.Builder.new()
+    for k in KINDS {
+        for f in w.found {
+            if f.kind == k { out.push_line(row_of(f, f.line)) }
+        }
+    }
+    out.push_str("{\"v\":1,\"status\":\"${if w.to_fix() == 0 { "clean" } else { "broken" }}\",\"fix\":${w.to_fix()},\"look\":${w.found.len() - w.to_fix()},")
+    out.push_str("\"known\":${w.known},\"gone\":${w.gone},")
+    out.push_str("\"pages\":${w.pages.len()},\"links\":${w.links},\"evidence\":${w.evidence},\"sealed\":${w.sealed}}\n")
+    out.finish()
+}
+
+/// Leaves out what an earlier `--json` answer already had, so only new things count. Line numbers may have moved.
+pub fn Wiki.forget(mut w: Wiki, earlier: str) fails { BadRules } {
+    let known = Map.new<str, u64>()
+    let line: u64 = 0
+    for row in earlier.lines() {
+        line += 1
+        if row.is_empty() || row.starts_with("{\"v\":1,") { continue }
+        let at = row.find("\"line\":") ?? row.len()
+        if !row.starts_with("{\"level\":") || at == row.len() { fail BadRules { line, why: "this is not from marrow --json" } }
+        let end = at + 7
+        while end < row.len() && std.text.is_ascii_digit(row.byte(end)) {
+            end += 1
+        }
+        let key = "${row[..at + 7]}0${row[end..]}"
+        let times = known.lookup(key) ?? 0
+        known.insert(move key, times + 1)
+    }
+    let fresh: Vec<Found> = []
+    for f in w.found {
+        let key = row_of(f, 0)
+        let left = known.lookup(key) ?? 0
+        if left == 0 {
+            fresh.push(f.clone())
+        } else {
+            known.insert(move key, left - 1)
+            w.known += 1
+        }
+    }
+    for key in known.keys_view() {
+        w.gone += known.lookup(key) ?? 0
+    }
+    w.found = fresh
+}
+
+/// A text between quotation marks the way JSON wants it.
+pub fn quoted(text: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("\"")
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 32 && c != '"' && c != '\\' && c != 127 { continue }
+        out.push_str(text[from..i])
+        if c == '"' || c == '\\' {
+            out.push_str("\\")
+            out.push_byte(c)
+        } else {
+            out.push_str("\\u00")
+            out.push_hex(c.to_u64(), 2, std.enc.Case.Lower)
+        }
+        from = i + 1
+    }
+    out.push_str(text[from..])
+    out.push_str("\"")
+    out.finish()
+}
+
+/// Nothing a page says may move the cursor or colour the terminal.
+priv fn tame(text: str) -> str {
+    let out = std.text.Builder.new()
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 32 && c != 127 { continue }
+        out.push_str(text[from..i])
+        out.push_str("?")
+        from = i + 1
+    }
+    out.push_str(text[from..])
+    out.finish()
+}
+
+priv fn Wiki.words(w: Wiki, all: bool, red: str, green: str, dim: str, off: str) -> str {
+    let out = std.text.Builder.new()
+    let bad = w.to_fix()
+    let cut = false
+    let read = "${count_of(w.pages.len(), "page", "pages")}, ${count_of(w.links, "link", "links")}, ${w.sealed} of ${count_of(w.evidence, "source", "sources")} still as filed"
+    if w.known > 0 { read.push(", ${count_of(w.known, "thing", "things")} known from before") }
+    if w.gone > 0 { read.push(", ${count_of(w.gone, "known thing", "known things")} gone, so write that list again") }
+    if bad == 0 {
+        out.push_str("${green}marrow: nothing to fix$off ($read)\n")
+    } else {
+        out.push_str("${red}marrow: ${count_of(bad, "thing", "things")} to fix$off ($read)\n")
+    }
+    for k in KINDS {
+        let mine = Vec.new<Found>()
+        for f in w.found {
+            if f.kind == k { mine.push(f.clone()) }
+        }
+        if mine.len() == 0 { continue }
+        let color = if must_fix(k) { red } else { dim }
+        out.push_str("\n  $color${title_of(k)}: ${mine.len()}$off\n")
+        let n: u64 = 0
+        for f in mine {
+            if n == SHOWN && !all { break }
+            n += 1
+            let line = if f.line > 0 { ":${f.line}" } else { "" }
+            let what = if f.what.is_empty() { "" } else { "   ${tame(f.what)}" }
+            out.push_str("      ${tame(f.place)}$line$what\n")
+        }
+        if mine.len() > n {
+            out.push_str("      and ${mine.len() - n} more\n")
+            cut = true
+        }
+    }
+    if cut { out.push_str("\n${dim}marrow --all shows everything.$off\n") }
+    out.finish()
+}

@@ -1,0 +1,174 @@
+namespace marrow
+
+const RULES: str = "# notes
+pages notes
+index index.md
+evidence raw/
+need title type
+types query concept
+tags SCHEMA.md Tags
+past log.md
+skip old
+"
+
+/// A small folder in memory. The front matter is fine, the index is whole, and one note links to the other.
+priv struct Small { names: Vec<str>, texts: Vec<str> }
+
+priv fn small() -> Small {
+    Small {
+        names: ["index.md", "notes/a.md", "notes/b.md", "raw/one.md", "log.md"],
+        texts: [
+            "- [[notes/a]] first\n- [[notes/b]] second\n",
+            "---\ntitle: A\ntype: query\ntags: [ink]\nsources: [raw/one.md]\n---\nSee [[b]].\n",
+            "---\ntitle: B\ntype: concept\nsources: [raw/one, \"https://example.com\"]\n---\nSee [a](a.md#top) and [[raw/one]].\n",
+            // The fingerprint of "The text.\n".
+            "---\nsha256: 89e89701855ceeb3bccbb61446fd832969dfe087884789ec4d2a048c1e2948c9\n---\nThe text.\n",
+            "gone: [[notes/deleted]]\n",
+        ],
+    }
+}
+
+priv fn Small.with(move s: Small, name: str, text: str) -> Small {
+    for i in 0..s.names.len() {
+        if s.names[i] == name {
+            s.texts[i] = text.clone()
+            return s
+        }
+    }
+    s.names.push(name.clone())
+    s.texts.push(text.clone())
+    s
+}
+
+priv fn Small.look(s: Small) -> Wiki fails { BadRules } {
+    let w = Wiki.new(Rules.parse(RULES)?, ["ink", "paper"])
+    for n in s.names {
+        w.file(n)
+        let cut = std.text.find_byte_in(n, 0, n.len(), '/')
+        if cut < n.len() { w.folder(n[..cut].clone()) }
+    }
+    for i in 0..s.names.len() {
+        w.read(s.names[i], std.bytes.of_str(s.texts[i]))
+    }
+    w.judge()
+    w
+}
+
+/// Every finding as `kind file:line what`.
+priv fn Small.finds(s: Small) -> str fails { BadRules } {
+    let w = s.look()?
+    let out: Vec<str> = []
+    for f in w.found {
+        out.push("${word_of(f.kind)} ${f.place}:${f.line} ${f.what}".trim())
+    }
+    std.text.join(out, " | ")
+}
+
+test "a good folder is left in peace" {
+    assert small().finds()? == ""
+}
+
+test "links that lead nowhere" {
+    let s = small().with("notes/b.md", "---\ntitle: B\ntype: concept\n---\n[[a]]\n[[notes/c]]\n[x](../raw/two.md) [y](#here) [z](mailto:a@example.com) [w](https://example.com/a) [v](/etc/x)\n[[raw]] [[old/a]]\n")
+    assert s.finds()? == "broken link notes/b.md:6 notes/c | broken link notes/b.md:7 raw/two.md | broken link notes/b.md:8 raw is a folder, not a page | broken link notes/b.md:8 old/a. Did you mean notes/a.md?"
+}
+
+test "the ways to write a link that is fine" {
+    for link in ["[[a]]", "[[A]]", "[[notes/a]]", "[[notes/a.md]]", "[[notes/a|A]]", "[[notes/a#part]]", "[[#part]]", "[[./notes/a]]", "[[/notes/a]]", "| [[notes/a\\|A]] |", "[a](a.md)", "[a](./a.md)", "[a](../notes/a.md)", "[a](<a.md>)", "[a](a.md \"A\")", "[a](a%2Emd)", "[1](see)"] {
+        let s = small().with("notes/b.md", "---\ntitle: B\ntype: concept\n---\n[[notes/a]] $link\n")
+        assert s.finds()? == ""
+    }
+}
+
+test "a page that shares its name with another one still counts" {
+    let s = small().with("notes/more/a.md", "---\ntitle: Another\ntype: query\n---\n[[a]]\n").with("index.md", "- [[notes/a]]\n- [[notes/b]]\n- [[notes/more/a]]\n")
+    // `[[a]]` could be either of them, so it is not called broken and does not count as a link to the new one.
+    assert s.finds()? == "nothing links here notes/more/a.md:0"
+}
+
+test "the index" {
+    assert small().with("index.md", "- [[notes/a]]\n").finds()? == "index notes/b.md:0 missing from index.md"
+    assert small().with("index.md", "- [[notes/a]]\n- [[notes/b]]\n- [[notes/a|again]]\n").finds()? == "index index.md:3 notes/a.md is listed twice"
+    assert small().with("index.md", "- [[notes/a]]\n- [[notes/b]]\n- [[notes/c]]\n").finds()? == "broken link index.md:3 notes/c"
+}
+
+test "front matter that breaks the rules" {
+    let cases: Vec<(str, str)> = [
+        ("no front", "front matter notes/a.md:1 no front matter"),
+        ("---\ntype: query\n---\n", "front matter notes/a.md:1 no title"),
+        ("---\ntitle: A\ntype: poem\n---\n", "front matter notes/a.md:3 the type \"poem\" is not one of yours"),
+        ("---\ntitle: A\ntype: query\ntags: [ink, blood]\n---\n", "front matter notes/a.md:4 the tag \"blood\" is not in SCHEMA.md"),
+        ("---\ntitle: A\ntype: query\ncreated: yesterday\n---\n", "front matter notes/a.md:4 created is not a date like 2026-12-31"),
+        ("---\ntitle: A\ntype: query\ncreated: 2026-02-30\n---\n", "front matter notes/a.md:4 created is not a date like 2026-12-31"),
+        ("---\ntitle: A\ntype: query\ncreated: 2026-12-02\nupdated: 2026-12-01\n---\n", "front matter notes/a.md:1 updated before it was created"),
+        ("---\ntitle: A\ntype: query\nsources: [raw/nine.md]\n---\n", "missing source notes/a.md:4 raw/nine.md"),
+        ("---\ntitle: b\ntype: query\n---\n", "same title notes/b.md:0 the same title as notes/a.md"),
+        ("---\ntitle: A\ntype: query\n---\nab\u{200b}c\n", "hidden characters notes/a.md:5"),
+    ]
+    for (text, want) in cases {
+        let s = small().with("notes/a.md", text).with("notes/c.md", "---\ntitle: C\ntype: query\n---\n[[a]] [[b]] [[c]]\n").with("index.md", "- [[notes/a]]\n- [[notes/b]]\n- [[notes/c]]\n")
+        assert s.finds()? == "$want | nothing links here notes/c.md:0" || s.finds()? == "nothing links here notes/c.md:0 | $want"
+    }
+}
+
+test "evidence" {
+    assert small().with("raw/one.md", "---\nsha256: 89e89701855ceeb3bccbb61446fd832969dfe087884789ec4d2a048c1e2948c9\n---\nThe text!\n").finds()? == "changed evidence raw/one.md:0"
+    assert small().with("raw/one.md", "---\nsha256: 89e89701855ceeb3bccbb61446fd832969dfe087884789ec4d2a048c1e2948c9\n---\n\nThe text.\n").finds()? == ""
+    assert small().with("raw/one.md", "---\nsha256: \"SHA256:89E89701855CEEB3BCCBB61446FD832969DFE087884789EC4D2A048C1E2948C9\"\n---\nThe text.\n").finds()? == ""
+    assert small().with("raw/one.md", "The text.\n").finds()? == "no fingerprint raw/one.md:0"
+    let w = small().look()?
+    assert w.sealed == 1 && w.evidence == 1 && w.to_fix() == 0
+}
+
+test "what was known before does not count, and what is new does" {
+    let old = small().with("index.md", "- [[notes/a]]\n- [[notes/b]]\n- [[notes/a]]\n").look()?
+    assert old.to_fix() == 1
+    let earlier = old.report(Look.Json, true)
+    // The same thing on another line is still the same thing.
+    let same = small().with("index.md", "\n\n- [[notes/a]]\n- [[notes/b]]\n- [[notes/a]]\n").look()?
+    same.forget(earlier)?
+    assert same.to_fix() == 0 && same.known == 1 && same.gone == 0
+    // A third time is one more than was known.
+    let more = small().with("index.md", "- [[notes/a]]\n- [[notes/b]]\n- [[notes/a]]\n- [[notes/a]]\n").look()?
+    more.forget(earlier)?
+    assert more.to_fix() == 1 && more.known == 1
+    let better = small().look()?
+    better.forget(earlier)?
+    assert better.to_fix() == 0 && better.known == 0 && better.gone == 1
+    let refused = try {
+        better.forget("something else\n")?
+        false
+    } catch { BadRules { .. } => true }
+    assert refused
+}
+
+test "the rules file" {
+    for bad in ["pages", "colour red", "tags SCHEMA.md", "index "] {
+        let refused = try {
+            let _ = Rules.parse(bad)?
+            false
+        } catch { BadRules { .. } => true }
+        assert refused
+    }
+    let r = Rules.parse(START)?
+    assert r.index == "index.md" && r.need.len() == 6 && r.types.len() == 4 && r.past.len() == 1
+    assert std.text.join(list_under("# A\n- no\n## Tags\nwords\n- ink\n### More\n- paper\n## Next\n- no\n", "Tags"), ",") == "ink,paper"
+    assert inside("raw/a.md", ["raw"]) && inside("raw", ["raw"]) && !inside("rawer/a.md", ["raw"])
+}
+
+test "dates" {
+    for good in ["2026-12-31", "2024-02-29", "2026-01-01T10:00:00Z", "2026-01-01 10:00"] {
+        assert is_date(good)
+    }
+    for bad in ["2026-02-29", "2026-13-01", "2026-00-10", "2026-1-1", "26-01-01", "2026-01-32", "2026-01-01x", ""] {
+        assert !is_date(bad)
+    }
+}
+
+test "an answer for programs is always one row for each finding" {
+    assert quoted("a\"b\\c\n\u{1b}é") == "\"a\\\"b\\\\c\\u000a\\u001bé\""
+    let w = small().with("notes/b.md", "---\ntitle: B\ntype: \"po\u{1b}[31mem\"\n---\n[[a]] [[x\"y]]\n").look()?
+    let rows = w.report(Look.Json, true).lines()
+    assert rows.len() == w.found.len() + 1
+    assert !w.report(Look.Plain, true).contains("\u{1b}")
+}

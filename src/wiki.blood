@@ -1,0 +1,318 @@
+/// The whole folder: every file in it, every page, and what is wrong with them. Nothing here can touch a file.
+namespace marrow
+
+/// The first seven have to be fixed. The last two are worth a look.
+@derive(Copy, Eq)
+pub enum Kind { Link, Index, Front, Source, Seal, Hidden, Twin, Unsealed, Lonely }
+
+pub struct Found { kind: Kind, place: str, line: u64, what: str }
+
+pub struct Wiki {
+    rules: Rules
+    tags: Set<str>
+    files: Set<str>
+    folders: Set<str>
+    /// The last part of a path, small, to the path. Empty when several share it.
+    priv by_name: Map<str, str>
+    pages: Vec<Page>
+    links: u64
+    evidence: u64
+    sealed: u64
+    found: Vec<Found>
+    /// Findings an earlier answer had too, and findings of that answer that are gone.
+    known: u64
+    gone: u64
+}
+
+/// Where a link leads.
+priv enum Lead { To { path: str }, Outside, Nowhere { why: str } }
+
+pub fn Wiki.new(move rules: Rules, tags: Vec<str>) -> Wiki {
+    let allowed = Set.new<str>()
+    for t in tags {
+        allowed.insert(t.clone())
+    }
+    Wiki {
+        rules,
+        tags: allowed,
+        files: Set.new(),
+        folders: Set.new(),
+        by_name: Map.new(),
+        pages: [],
+        links: 0,
+        evidence: 0,
+        sealed: 0,
+        found: [],
+        known: 0,
+        gone: 0,
+    }
+}
+
+/// Every file has to be known before the first link can be followed.
+pub fn Wiki.file(mut w: Wiki, path: str) {
+    let name = small_name(path)
+    let value = if w.by_name.contains(name) { "" } else { path.clone() }
+    w.by_name.insert(move name, move value)
+    let _ = w.files.insert(path.clone())
+}
+
+pub fn Wiki.folder(mut w: Wiki, path: str) { let _ = w.folders.insert(path.clone()) }
+
+priv fn last_part(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' {
+        at -= 1
+    }
+    path[at..]
+}
+
+priv fn small_name(path: str) -> str {
+    let name = last_part(path)
+    std.text.lower(if name.ends_with(".md") { name[..name.len() - 3] } else { name })
+}
+
+pub fn Wiki.read(mut w: Wiki, path: str, d: [u8]) {
+    if inside(path, w.rules.evidence) {
+        w.seal(path, d)
+    } else {
+        w.pages.push(read_page(path, d))
+    }
+}
+
+/// Evidence says what its own text added up to on the day it was filed.
+priv fn Wiki.seal(mut w: Wiki, path: str, d: [u8]) {
+    w.evidence += 1
+    let start = body_start(d)
+    let page = read_page(path, d[0..start])
+    let said = std.text.lower(page.value("sha256"))
+    if said.starts_with("sha256:") { said = said[7..].trim().clone() }
+    if said.is_empty() {
+        w.add(Kind.Unsealed, path, 0, "")
+        return
+    }
+    let from = start
+    if hex_of(d[from..]) != said {
+        // Some tools leave out the empty line after the front matter.
+        while from < d.len() && (d[from] == '\n' || d[from] == '\r') {
+            from += 1
+        }
+        if hex_of(d[from..]) != said {
+            w.add(Kind.Seal, path, 0, "")
+            return
+        }
+    }
+    w.sealed += 1
+}
+
+priv fn hex_of(d: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for b in std.crypto.sha256(d) {
+        out.push_byte(std.enc.hex_digit_lower(b.to_u64() >> 4))
+        out.push_byte(std.enc.hex_digit_lower(b.to_u64() & 15))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn Wiki.add(mut w: Wiki, kind: Kind, place: str, line: u64, what: str) {
+    w.found.push(Found { kind, place: place.clone(), line, what: what.clone() })
+}
+
+pub fn Wiki.judge(mut w: Wiki) {
+    let listed = Set.new<str>()
+    let linked = Set.new<str>()
+    let news: Vec<Found> = []
+    for p in w.pages {
+        for line in p.hidden {
+            news.push(Found { kind: Kind.Hidden, place: p.path.clone(), line, what: "" })
+        }
+        if inside(p.path, w.rules.past) { continue }
+        let is_index = p.path == w.rules.index
+        for link in p.links {
+            w.links += 1
+            match w.lead(p.path, link) {
+                .Outside => {},
+                .Nowhere { why } => news.push(Found { kind: Kind.Link, place: p.path.clone(), line: link.line, what: why.clone() }),
+                .To { path } => if is_index {
+                    if inside(path, w.rules.pages) && listed.contains(path) {
+                        news.push(Found { kind: Kind.Index, place: p.path.clone(), line: link.line, what: "$path is listed twice" })
+                    }
+                    listed.insert(path.clone())
+                } else if path != p.path {
+                    linked.insert(path.clone())
+                },
+            }
+        }
+    }
+    let titles = Map.new<str, str>()
+    for p in w.pages {
+        if !inside(p.path, w.rules.pages) { continue }
+        w.front(p, mut news)
+        if !w.rules.index.is_empty() && !listed.contains(p.path) {
+            news.push(Found { kind: Kind.Index, place: p.path.clone(), line: 0, what: "missing from ${w.rules.index}" })
+        }
+        let title = std.text.lower(p.value("title"))
+        if !title.is_empty() {
+            if titles.lookup(title) is .Some(other) {
+                news.push(Found { kind: Kind.Twin, place: p.path.clone(), line: 0, what: "the same title as $other" })
+            } else {
+                titles.insert(move title, p.path.clone())
+            }
+        }
+        if !linked.contains(p.path) { news.push(Found { kind: Kind.Lonely, place: p.path.clone(), line: 0, what: "" }) }
+    }
+    for f in news {
+        w.found.push(f.clone())
+    }
+}
+
+/// What a page has to say about itself.
+priv fn Wiki.front(w: Wiki, p: Page, mut news: Vec<Found>) {
+    let tell = Vec.new<(u64, str)>()
+    if !p.front && w.rules.need.len() > 0 {
+        news.push(Found { kind: Kind.Front, place: p.path.clone(), line: 1, what: "no front matter" })
+        return
+    }
+    for name in w.rules.need {
+        if p.value(name).is_empty() { tell.push((1, "no $name")) }
+    }
+    for f in p.fields {
+        if f.name == "created" || f.name == "updated" {
+            for v in f.values {
+                if !is_date(v) { tell.push((f.line, "${f.name} is not a date like 2026-12-31")) }
+            }
+        } else if f.name == "type" && w.rules.types.len() > 0 {
+            for v in f.values {
+                if !w.rules.types.contains(v) { tell.push((f.line, "the type \"$v\" is not one of yours")) }
+            }
+        } else if f.name == "tags" && w.tags.len() > 0 {
+            for v in f.values {
+                if !w.tags.contains(v) { tell.push((f.line, "the tag \"$v\" is not in ${w.rules.tag_file}")) }
+            }
+        }
+    }
+    let born = p.value("created")
+    let changed = p.value("updated")
+    if is_date(born) && is_date(changed) && std.text.cmp(changed, born) == std.Ordering.Less {
+        tell.push((1, "updated before it was created"))
+    }
+    for (line, what) in tell {
+        news.push(Found { kind: Kind.Front, place: p.path.clone(), line, what: what.clone() })
+    }
+    if p.field("sources") is .Some(f) {
+        for v in f.values {
+            if v.contains("://") { continue }
+            let path = trim_marks(v)
+            if !w.files.contains(path) && !w.files.contains("$path.md") {
+                news.push(Found { kind: Kind.Source, place: p.path.clone(), line: f.line, what: path })
+            }
+        }
+    }
+}
+
+/// `[[raw/one]]` in a list of sources means `raw/one`.
+priv fn trim_marks(v: str) -> str {
+    let t = v.trim()
+    let inner = if t.starts_with("[[") && t.ends_with("]]") { t[2..t.len() - 2].clone() } else { t.clone() }
+    let cut = std.text.find_byte_in(inner, 0, inner.len(), '|')
+    inner[..cut].trim()
+}
+
+/// Whether a text starts with a real calendar day. A time may follow it.
+pub fn is_date(v: str) -> bool {
+    if v.len() < 10 || v.byte(4) != '-' || v.byte(7) != '-' { return false }
+    for i in 0..10 {
+        if i != 4 && i != 7 && !std.text.is_ascii_digit(v.byte(i)) { return false }
+    }
+    if v.len() > 10 && v.byte(10) != 'T' && v.byte(10) != ' ' { return false }
+    let year = std.text.parse_u64(v[0..4]) ?? 0
+    let month = std.text.parse_u64(v[5..7]) ?? 0
+    let day = std.text.parse_u64(v[8..10]) ?? 0
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    let last: u64 = if month == 2 {
+        if leap { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+    month >= 1 && month <= 12 && day >= 1 && day <= last
+}
+
+priv fn Wiki.lead(w: Wiki, from: str, link: Link) -> Lead {
+    if link.wiki { w.lead_wiki(link.to) } else { w.lead_path(from, link.to) }
+}
+
+priv fn cut_at(text: str, c: u8) -> str { text[..std.text.find_byte_in(text, 0, text.len(), c)].clone() }
+
+priv fn Wiki.lead_wiki(w: Wiki, to: str) -> Lead {
+    // In a table the bar before another name is written `\|`.
+    let name = cut_at(cut_at(to, '|'), '#').trim().clone()
+    if name.ends_with("\\") { name = name[..name.len() - 1].trim().clone() }
+    while name.starts_with("./") {
+        name = name[2..].clone()
+    }
+    if name.starts_with("/") { name = name[1..].clone() }
+    if name.is_empty() { return .Outside }
+    let page = "$name.md"
+    if w.files.contains(page) { return .To { path: page } }
+    if w.files.contains(name) { return .To { path: name.clone() } }
+    let near = w.by_name.lookup(small_name(name)) ?? "?"
+    if !name.contains("/") && near != "?" { return if near.is_empty() { .Outside } else { .To { path: near } } }
+    if w.folders.contains(name) { return .Nowhere { why: "$name is a folder, not a page" } }
+    if near != "?" && !near.is_empty() { return .Nowhere { why: "$name. Did you mean $near?" } }
+    .Nowhere { why: name.clone() }
+}
+
+priv fn Wiki.lead_path(w: Wiki, from: str, to: str) -> Lead {
+    let whole_target = to.trim()
+    let target = if whole_target.starts_with("<") { cut_at(whole_target[1..], '>') } else { cut_at(whole_target, ' ') }
+    let colon = std.text.find_byte_in(target, 0, target.len(), ':')
+    let slash = std.text.find_byte_in(target, 0, target.len(), '/')
+    if colon < target.len() && colon < slash || target.contains("://") { return .Outside }
+    let path = unescape(cut_at(cut_at(target, '#'), '?'))
+    if path.is_empty() || path.starts_with("/") || path.starts_with("$") || path.starts_with("{") { return .Outside }
+    // `[1](see)` is somebody writing, not a link to a file.
+    if !path.contains("/") && !path.contains(".") { return .Outside }
+    let parts: Vec<str> = []
+    let own = from.split("/")
+    for i in 0..own.len() - 1 {
+        parts.push(own[i].clone())
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if parts.len() == 0 { return .Outside }
+            let _ = parts.pop() ?? ""
+        } else {
+            parts.push(part.clone())
+        }
+    }
+    let whole = std.text.join(parts, "/")
+    if w.files.contains(whole) { return .To { path: whole } }
+    if whole.is_empty() || w.folders.contains(whole) || w.files.contains("$whole.md") { return .Outside }
+    .Nowhere { why: whole }
+}
+
+/// `%20` is a space.
+priv fn unescape(text: str) -> str {
+    if !text.contains("%") { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '%' && i + 2 < text.len() + 0 {
+            let high = std.enc.hex_nibble(text.byte(i + 1))
+            let low = std.enc.hex_nibble(text.byte(i + 2))
+            if high is .Some(h) {
+                if low is .Some(l) {
+                    out.push_byte(h * 16 + l)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}

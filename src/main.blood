@@ -1,0 +1,190 @@
+/// Marrow: keeps a folder of linked notes honest.
+///
+/// It reads files and prints. It has no network and starts no program, and only `walk` below touches the disk.
+namespace marrow
+
+const HELP: str = "marrow: keeps a folder of linked notes honest
+
+  marrow [FOLDER]     check the notes in a folder, or in this one
+    --all             show everything it found, not the first few of each kind
+    --json            one finding on each line, for another program
+    --rules FILE      rules from another place than marrow.txt in that folder,
+                      so whoever writes the notes cannot loosen them
+    --known FILE      an earlier --json answer: only what is new counts
+  marrow --start      print a marrow.txt to start from
+
+It looks for links that lead nowhere, pages the index forgot, front matter that breaks your own rules,
+sources that are missing or were changed after they were filed, and characters nobody can see.
+
+It says 0 when there is nothing to fix, 1 when there is, and 2 when it could not check.
+"
+
+const START: str = "# What this folder expects of itself. Lines that start with # are notes.
+
+# Folders with the pages people read, and the page that lists them all.
+pages notes
+index index.md
+
+# Folders with what the pages rest on. A sha256 in their front matter keeps them honest.
+evidence sources
+
+# What every page has to say about itself, and what is allowed there.
+need title created updated type tags sources
+types entity concept comparison query
+
+# The file and the heading with the tags you allow, one on each line.
+#tags SCHEMA.md Tags
+
+# Records of what happened. They may point to pages that are gone.
+past log.md
+
+# Folders and files to leave alone.
+#skip drafts
+"
+
+pub struct Trouble { why: str }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let look = if std.sys.Stdio.is_tty(1) && (std.sys.Env.var_non_empty("NO_COLOR") is .None) { Look.Color } else { Look.Plain }
+    let all = false
+    let root = ""
+    let list = ""
+    let known = ""
+    let wants = ""
+    let out = ""
+    let code: u8 = 0
+    let go = true
+    for a in std.os.args() {
+        if wants == "--rules" {
+            list = a.clone()
+            wants = ""
+        } else if wants == "--known" {
+            known = a.clone()
+            wants = ""
+        } else if a == "--rules" || a == "--known" {
+            wants = a.clone()
+        } else if a == "--all" {
+            all = true
+        } else if a == "--json" {
+            look = Look.Json
+        } else if a == "--start" {
+            out = START.clone()
+            go = false
+        } else if a == "--help" || a == "-h" || a == "help" {
+            out = HELP.clone()
+            go = false
+        } else if a.starts_with("-") || !root.is_empty() {
+            out = "marrow: I do not know \"$a\"\n\n$HELP"
+            code = 2
+            go = false
+        } else {
+            root = a.clone()
+        }
+    }
+    if !wants.is_empty() {
+        out = "marrow: $wants needs a file\n"
+        code = 2
+        go = false
+    }
+    if go {
+        if root.is_empty() { root = "." }
+        if list.is_empty() { list = std.path.join(root, "marrow.txt") }
+        try {
+            let w = check(root, list)?
+            if !known.is_empty() { forget(mut w, known)? }
+            out = w.report(look, all)
+            code = if w.to_fix() == 0 { 0 } else { 1 }
+        } catch {
+            Trouble { why } => {
+                out = if look == Look.Json { "{\"v\":1,\"status\":\"unsure\",\"why\":${quoted(why)}}\n" } else { "marrow: could not check: $why\n" }
+                code = 2
+            }
+        }
+    }
+    try {
+        std.sys.Stdio.write_out(out)?
+        code
+    } catch {
+        std.sys.IoError { .. } => 2
+    }
+}
+
+pub fn check(root: str, list: str) -> Wiki needs { std.sys.Fs } fails { Trouble } {
+    let text = read_text(list)?
+    let rules = try {
+        Rules.parse(text)?
+    } catch {
+        BadRules { line, why } => fail Trouble { why: "line $line of $list: $why" }
+    }
+    let tags: Vec<str> = []
+    if !rules.tag_file.is_empty() {
+        tags = list_under(read_text(std.path.join(root, rules.tag_file))?, rules.tag_heading)
+        if tags.len() == 0 { fail Trouble { why: "${rules.tag_file} has no list under \"${rules.tag_heading}\"" } }
+    }
+    let w = Wiki.new(move rules, tags)
+    let pages: Vec<str> = []
+    walk(root, "", mut w, mut pages)?
+    for place in [w.rules.pages.clone(), w.rules.evidence.clone()] {
+        for p in place {
+            if !w.folders.contains(p) { fail Trouble { why: "$list names the folder $p, and it is not there" } }
+        }
+    }
+    if !w.rules.index.is_empty() && !w.files.contains(w.rules.index) { fail Trouble { why: "$list names ${w.rules.index}, and it is not there" } }
+    for path in pages {
+        let d = try {
+            std.sys.Fs.read(std.path.join(root, path))?
+        } catch {
+            std.sys.IoError { .. } => fail Trouble { why: "I cannot read $path" }
+        }
+        w.read(path, d)
+    }
+    w.judge()
+    w
+}
+
+priv fn forget(mut w: Wiki, known: str) needs { std.sys.Fs } fails { Trouble } {
+    let text = read_text(known)?
+    try {
+        w.forget(text)?
+    } catch {
+        BadRules { line, why } => fail Trouble { why: "line $line of $known: $why" }
+    }
+}
+
+/// Every file and folder, without the ones that start with a dot. It never follows a link out of the folder.
+priv fn walk(root: str, under: str, mut w: Wiki, mut pages: Vec<str>) needs { std.sys.Fs } fails { Trouble } {
+    let open: Vec<str> = [under.clone()]
+    while open.len() > 0 {
+        let dir = open.pop() ?? ""
+        let list = try {
+            std.sys.Fs.list(if dir.is_empty() { root.clone() } else { std.path.join(root, dir) })?
+        } catch {
+            std.sys.IoError { .. } => fail Trouble { why: if dir.is_empty() { "there is no folder $root" } else { "I cannot open the folder $dir" } }
+        }
+        for e in list {
+            if e.name.starts_with(".") { continue }
+            let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+            match e.kind {
+                .Dir => {
+                    w.folder(path)
+                    if !inside(path, w.rules.skip) { open.push(path) }
+                },
+                .Symlink | .Other => w.file(path),
+                .File => {
+                    if path.ends_with(".md") && !inside(path, w.rules.skip) { pages.push(path.clone()) }
+                    w.file(path)
+                },
+            }
+        }
+    }
+    pages.sort()
+}
+
+priv fn read_text(name: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    try {
+        std.sys.Fs.read_text(name)?
+    } catch {
+        std.sys.IoError { .. } => fail Trouble { why: if name.ends_with("marrow.txt") { "I cannot read $name. marrow --start prints one to begin with" } else { "I cannot read $name" } }
+        Malformed { .. } => fail Trouble { why: "$name is not plain text" }
+    }
+}

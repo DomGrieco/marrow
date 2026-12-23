@@ -1,0 +1,225 @@
+/// One Markdown file taken apart: what it says about itself, and where it points.
+namespace marrow
+
+/// One line of the front matter. A single value is a list of one.
+pub struct Field { name: str, values: Vec<str>, line: u64 }
+
+/// A link out of a page. `wiki` is `[[name]]`, the others are `[text](path)`.
+pub struct Link { to: str, line: u64, wiki: bool }
+
+pub struct Page { path: str, front: bool, fields: Vec<Field>, links: Vec<Link>, hidden: Vec<u64> }
+
+/// Where the text after the front matter starts. Zero when there is no front matter.
+pub fn body_start(d: [u8]) -> u64 {
+    if !d.starts_with("---\n") && !d.starts_with("---\r\n") { return 0 }
+    let at = std.bytes.find_byte(d, 0, d.len(), '\n') + 1
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let stop = if end > at && d[end - 1] == '\r' { end - 1 } else { end }
+        if stop == at + 3 && d[at..stop].starts_with("---") { return if end < d.len() { end + 1 } else { end } }
+        at = end + 1
+    }
+    0
+}
+
+pub fn read_page(path: str, d: [u8]) -> Page {
+    let start = body_start(d)
+    let page = Page { path: path.clone(), front: start > 0, fields: [], links: [], hidden: [] }
+    let first: u64 = 1
+    if start > 0 {
+        let head = std.text.from_utf8_lossy(d[0..start])
+        first += read_front(head, mut page.fields)
+    }
+    read_links(d, start, first, mut page.links, mut page.hidden)
+    page
+}
+
+/// Reads the simple part of YAML that notes use: `name: value`, `name: [a, b]` and `name:` with `- item` lines.
+/// Returns how many lines the front matter has.
+priv fn read_front(head: str, mut fields: Vec<Field>) -> u64 {
+    let lines: u64 = 0
+    let list_open = false
+    for raw in head.lines() {
+        lines += 1
+        let row = raw.trim()
+        if row.is_empty() || row.starts_with("---") || row.starts_with("#") { continue }
+        if list_open {
+            let last = fields.len() - 1
+            let ends = row.ends_with("]")
+            add_items(if ends { row[..row.len() - 1].clone() } else { row.clone() }, mut fields.items[last].values)
+            list_open = !ends
+            continue
+        }
+        if row.starts_with("- ") && fields.len() > 0 {
+            let last = fields.len() - 1
+            fields.items[last].values.push(bare(row[2..]))
+            continue
+        }
+        let colon = std.text.find_byte_in(row, 0, row.len(), ':')
+        if colon == row.len() || colon == 0 || raw.starts_with(" ") { continue }
+        let field = Field { name: row[..colon].clone(), values: [], line: lines }
+        let rest = row[colon + 1..].trim()
+        if rest.starts_with("[") && !rest.starts_with("[[") {
+            let ends = rest.ends_with("]")
+            add_items(if ends { rest[1..rest.len() - 1].clone() } else { rest[1..].clone() }, mut field.values)
+            list_open = !ends
+        } else if !rest.is_empty() {
+            field.values.push(bare(rest))
+        }
+        fields.push(move field)
+    }
+    lines
+}
+
+priv fn add_items(text: str, mut into: Vec<str>) {
+    for part in text.split(",") {
+        let item = bare(part)
+        if !item.is_empty() { into.push(item) }
+    }
+}
+
+/// A value without the quotation marks around it.
+priv fn bare(text: str) -> str {
+    let t = text.trim()
+    let n = t.len()
+    if n >= 2 && (t.byte(0) == '"' || t.byte(0) == '\'') && t.byte(n - 1) == t.byte(0) { t[1..n - 1].clone() } else { t.clone() }
+}
+
+/// Every link outside of code, and every line with characters nobody can see.
+priv fn read_links(d: [u8], start: u64, first: u64, mut links: Vec<Link>, mut hidden: Vec<u64>) {
+    let n = d.len()
+    let line = first
+    let at = start
+    let fence: u8 = 0
+    let fence_len: u64 = 0
+    while at < n {
+        let end = std.bytes.find_byte(d, at, n, '\n')
+        if has_hidden(d, at, end) { hidden.push(line) }
+        let i = at
+        while i < end && d[i] == ' ' {
+            i += 1
+        }
+        let mark = if i < end { d[i] } else { 0u8 }
+        let run = if mark == '`' || mark == '~' { run_of(d, i, end, mark) } else { 0u64 }
+        if fence == 0 && run >= 3 {
+            fence = mark
+            fence_len = run
+        } else if fence != 0 {
+            if mark == fence && run >= fence_len { fence = 0 }
+        } else {
+            line_links(d, at, end, line, mut links)
+        }
+        at = end + 1
+        line += 1
+    }
+}
+
+priv fn run_of(d: [u8], from: u64, end: u64, c: u8) -> u64 {
+    let i = from
+    while i < end && d[i] == c {
+        i += 1
+    }
+    i - from
+}
+
+priv fn line_links(d: [u8], from: u64, end: u64, line: u64, mut links: Vec<Link>) {
+    let i = from
+    while i + 1 < end {
+        let c = d[i]
+        if c == '`' {
+            i = past_code(d, i, end)
+        } else if c == '[' && d[i + 1] == '[' {
+            let close = find_pair(d, i + 2, end)
+            if close == end {
+                i += 2
+            } else {
+                links.push(Link { to: std.text.from_utf8_lossy(d[i + 2..close]), line, wiki: true })
+                i = close + 2
+            }
+        } else if c == ']' && d[i + 1] == '(' {
+            let close = past_target(d, i + 2, end)
+            if close < end { links.push(Link { to: std.text.from_utf8_lossy(d[i + 2..close]), line, wiki: false }) }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// The end of a piece of code that starts at `i`, or just past the marks when it never ends on this line.
+priv fn past_code(d: [u8], i: u64, end: u64) -> u64 {
+    let marks = run_of(d, i, end, '`')
+    let at = i + marks
+    while at < end {
+        if d[at] == '`' {
+            let run = run_of(d, at, end, '`')
+            at += run
+            if run == marks { return at }
+        } else {
+            at += 1
+        }
+    }
+    i + marks
+}
+
+/// Where `]]` is, or `end`.
+priv fn find_pair(d: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i + 1 < end {
+        if d[i] == ']' && d[i + 1] == ']' { return i }
+        i += 1
+    }
+    end
+}
+
+/// Where the `)` of a link target is, or `end`. A path can have brackets of its own.
+priv fn past_target(d: [u8], from: u64, end: u64) -> u64 {
+    let depth: u64 = 0
+    let i = from
+    while i < end {
+        if d[i] == '(' {
+            depth += 1
+        } else if d[i] == ')' {
+            if depth == 0 { return i }
+            depth -= 1
+        }
+        i += 1
+    }
+    end
+}
+
+/// Zero width, direction changing and tag characters: a place to hide words from people that a program still reads.
+/// The joiner inside an emoji and the mark that makes one colourful are fine.
+priv fn has_hidden(d: [u8], from: u64, end: u64) -> bool {
+    let i = from
+    while i + 2 < end {
+        let c = d[i]
+        if c == 0xE2 {
+            let b = d[i + 1]
+            let e = d[i + 2]
+            if b == 0x80 && (e == 0x8B || e == 0x8E || e == 0x8F || (e >= 0xAA && e <= 0xAE)) { return true }
+            if b == 0x81 && (e >= 0xA0 && e <= 0xA9) { return true }
+        } else if c == 0xF3 && d[i + 1] == 0xA0 && (d[i + 2] == 0x80 || d[i + 2] == 0x81) {
+            return true
+        } else if c == 0xEF && d[i + 1] == 0xBB && d[i + 2] == 0xBF {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn Page.field(p: Page, name: str) -> Option<Field> {
+    for f in p.fields {
+        if f.name == name { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// The one value of a field, or an empty text.
+pub fn Page.value(p: Page, name: str) -> str {
+    for f in p.fields {
+        if f.name == name && f.values.len() > 0 { return f.values[0].clone() }
+    }
+    ""
+}

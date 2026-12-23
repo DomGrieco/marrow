@@ -1,0 +1,102 @@
+/// What this wiki expects of itself, read from `marrow.txt` in its folder.
+namespace marrow
+
+pub struct Rules {
+    /// Folders with the pages people read. They need front matter and a place in the index.
+    pages: Vec<str>
+    /// Folders with what the pages rest on. It is filed once and never changed.
+    evidence: Vec<str>
+    index: str
+    need: Vec<str>
+    types: Vec<str>
+    /// The file and the heading that list the allowed tags.
+    tag_file: str
+    tag_heading: str
+    /// Left alone completely.
+    skip: Vec<str>
+    /// Records of what happened, such as a log. They may point to pages that are gone.
+    past: Vec<str>
+}
+
+pub struct BadRules { line: u64, why: str }
+
+pub fn Rules.none() -> Rules {
+    Rules { pages: [], evidence: [], index: "", need: [], types: [], tag_file: "", tag_heading: "", skip: [], past: [] }
+}
+
+pub fn Rules.parse(text: str) -> Rules fails { BadRules } {
+    let r = Rules.none()
+    let line: u64 = 0
+    for raw in text.lines() {
+        line += 1
+        let row = raw.trim()
+        if row.is_empty() || row.starts_with("#") { continue }
+        let gap = 0u64
+        while gap < row.len() && !std.text.is_ascii_space(row.byte(gap)) {
+            gap += 1
+        }
+        let word = row[..gap]
+        let rest = row[gap..].trim()
+        if rest.is_empty() { fail BadRules { line, why: "\"$word\" needs something after it" } }
+        if word == "pages" {
+            add_words(rest, mut r.pages)
+        } else if word == "evidence" {
+            add_words(rest, mut r.evidence)
+        } else if word == "need" {
+            add_words(rest, mut r.need)
+        } else if word == "types" {
+            add_words(rest, mut r.types)
+        } else if word == "skip" {
+            add_words(rest, mut r.skip)
+        } else if word == "past" {
+            add_words(rest, mut r.past)
+        } else if word == "index" {
+            r.index = rest
+        } else if word == "tags" {
+            let cut = std.text.find_byte_in(rest, 0, rest.len(), ' ')
+            if cut == rest.len() { fail BadRules { line, why: "tags needs a file and a heading, such as: tags SCHEMA.md Tags" } }
+            r.tag_file = rest[..cut].clone()
+            r.tag_heading = rest[cut..].trim()
+        } else {
+            fail BadRules { line, why: "I do not know \"$word\"" }
+        }
+    }
+    r
+}
+
+priv fn add_words(text: str, mut into: Vec<str>) {
+    for part in text.split(" ") {
+        let word = part.trim()
+        let clean = if word.ends_with("/") { word[..word.len() - 1].clone() } else { word.clone() }
+        if !clean.is_empty() { into.push(clean) }
+    }
+}
+
+/// Whether a path is one of these, or inside one of them.
+pub fn inside(path: str, places: Vec<str>) -> bool {
+    for p in places {
+        if path == p { return true }
+        if path.len() > p.len() && path.byte(p.len()) == '/' && path.starts_with(p) { return true }
+    }
+    false
+}
+
+/// The list under a heading: `- one` lines up to the next heading of the same or a higher level.
+pub fn list_under(text: str, heading: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let level: u64 = 0
+    for raw in text.lines() {
+        let row = raw.trim()
+        let marks: u64 = 0
+        while marks < row.len() && row.byte(marks) == '#' {
+            marks += 1
+        }
+        if marks > 0 && marks < row.len() && row.byte(marks) == ' ' {
+            if level > 0 && marks <= level { return out }
+            if level == 0 && row[marks..].trim() == heading { level = marks }
+        } else if level > 0 && (row.starts_with("- ") || row.starts_with("* ")) {
+            out.push(row[2..].trim())
+        }
+    }
+    out
+}

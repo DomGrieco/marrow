@@ -1,0 +1,82 @@
+namespace marrow
+
+priv fn targets(text: str) -> str {
+    let out: Vec<str> = []
+    for l in read_page("a.md", std.bytes.of_str(text)).links {
+        out.push("${l.line}${if l.wiki { "w" } else { "p" }} ${l.to}")
+    }
+    std.text.join(out, ", ")
+}
+
+test "links are found where they are" {
+    assert targets("one [[a/b]] two [[c|C]]\n[text](d/e.md \"title\")") == "1w a/b, 1w c|C, 2p d/e.md \"title\""
+    assert targets("---\ntitle: x\n---\n\n[[a]]") == "5w a"
+    assert targets("![[picture.png]] and ![alt](p.png)") == "1w picture.png, 1p p.png"
+    assert targets("[a](b(c).md) [[open and [[shut]]") == "1p b(c).md, 1w open and [[shut"
+}
+
+test "code is not a link" {
+    assert targets("`[[a]]` ``[[b]] ` [[c]]`` [[d]]") == "1w d"
+    assert targets("```\n[[a]]\n```\n[[b]]") == "4w b"
+    assert targets("````md\n```\n[[a]]\n```\n[[b]]\n````\n[[c]]") == "7w c"
+    assert targets("~~~\n[[a]]\n```\n~~~\n[[b]]") == "5w b"
+    assert targets("a lonely ` mark [[a]]") == "1w a"
+    assert targets("```\nnever closed [[a]]") == ""
+}
+
+test "front matter" {
+    let p = read_page("a.md", std.bytes.of_str("---\ntitle: \"A: b\"\ntags: [one, 'two', three]\nsources:\n  - raw/a.md\n  - \"raw/b.md\"\nlong: [x,\n  y]\nempty:\n# note\n---\nbody"))
+    assert p.front
+    assert p.value("title") == "A: b"
+    assert std.text.join((p.field("tags") ?? Field { name: "", values: [], line: 0 }).values, "/") == "one/two/three"
+    assert std.text.join((p.field("sources") ?? Field { name: "", values: [], line: 0 }).values, "/") == "raw/a.md/raw/b.md"
+    assert std.text.join((p.field("long") ?? Field { name: "", values: [], line: 0 }).values, "/") == "x/y"
+    assert p.value("empty") == ""
+    assert p.value("nothing") == ""
+    assert (p.field("sources") ?? Field { name: "", values: [], line: 0 }).line == 4
+}
+
+test "where the text starts" {
+    let starts: Vec<(str, u64)> = [
+        ("---\na: b\n---\nx", 13), ("---\r\na: b\r\n---\r\nx", 16), ("---\n---\nx", 8), ("---\na: b\n", 0), ("no\n---\n---\n", 0),
+        ("---\na: b\n---", 12), ("", 0), ("---\n----\n---\n", 13),
+    ]
+    for (text, at) in starts {
+        assert body_start(std.bytes.of_str(text)) == at
+    }
+}
+
+test "characters nobody can see" {
+    for hidden in ["\u{200b}", "\u{200e}", "\u{202e}", "\u{2066}", "\u{2060}", "\u{feff}", "\u{e0041}"] {
+        let p = read_page("a.md", std.bytes.of_str("fine\na${hidden}b\n"))
+        assert p.hidden.len() == 1
+        assert p.hidden[0] == 2
+    }
+    // An emoji family, a coloured heart, a dash and an ellipsis are not hiding anything.
+    for fine in ["\u{1f468}\u{200d}\u{1f469}", "\u{2764}\u{fe0f}", "\u{2014}\u{2026}\u{2019}", "caf\u{e9}"] {
+        assert read_page("a.md", std.bytes.of_str(fine)).hidden.len() == 0
+    }
+}
+
+test "no page can break the reader" {
+    let bits = ["---\n", "[[", "]]", "](", ")", "`", "```", "\n", "a", ":", " ", "- ", "[", "|", "#", "~~~", "\u{200b}", "\r", ",", "'"]
+    verify.property(seed: 1, trials: 4000) { mut t =>
+        let text = std.bytes.Bytes.new()
+        for _ in 0..t.uint_span(0, 40) {
+            if t.pick(8) == 0 { text.push_bytes(t.bytes(4)) } else { text.push_str(bits[t.pick(bits.len())]) }
+        }
+        let p = read_page("a.md", text)
+        let lines: u64 = 1
+        for i in 0..text.len() {
+            if text.byte(i) == '\n' { lines += 1 }
+        }
+        let fine = true
+        for l in p.links {
+            if l.line < 1 || l.line > lines { fine = false }
+        }
+        for n in p.hidden {
+            if n < 1 || n > lines { fine = false }
+        }
+        fine
+    }
+}
