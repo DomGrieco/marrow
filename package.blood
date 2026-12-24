@@ -4,4 +4,5 @@ Package {
     entry: "marrow.main"
     caps: [.Stdio, .Fs, .Env]
     test_deps: [Dep { name: "verify", source: .Blood }]
+    toolchain: "0.0.21"
 }
